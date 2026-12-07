@@ -1,0 +1,47 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.egg-info/
+.Python
+build/
+dist/
+.pytest_cache/
+
+# Virtual environments
+.venv/
+venv/
+env/
+ENV/
+
+# Datasets (downloaded / generated locally)
+datasets_raw/
+*.zip
+*.h5
+*.hdf5
+
+# Model checkpoints & weights
+checkpoints/
+*.pt
+*.pth
+*.ckpt
+
+# TensorBoard / logs
+runs/
+logs/
+events.out.tfevents.*
+
+# Inference outputs
+inference_result.png
+my_result*.png
+
+# Secrets / environment
+.env
+kaggle.json
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

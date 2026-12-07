@@ -1,0 +1,87 @@
+# SAFRAN default config, sized for a 4GB GPU (e.g. RTX 2050).
+#
+# Token count N = sum(grid_size^2 for grid_size in scale_grid_sizes) drives BOTH
+# memory and compute, since SARA's R_script relation term is O(N^2 * d_model)
+# per layer. Two separate profiling passes matter here because image resolution
+# differs a lot by stage (stage 1: 64x64 crops, stage 3: 384x384 pages), and the
+# CNN backbone's fixed per-image cost changes which term actually dominates:
+#
+# uTHCD-crop profiling (image_size=64, stage 1/2 territory), 2 SARA layers, batch=16:
+#   [2,4,8]   -> N=84   ~155 samples/s  (~8 min/epoch on uTHCD's 71760 images)
+#   [3,6,12]  -> N=189  ~34 samples/s
+#   [4,8,16]  -> N=336  ~11 samples/s
+#   [8,16,32] -> N=1344 ~0.5 samples/s  (impractically slow at this scale)
+#
+# Page profiling (image_size=384, stage 3), batch=16, measured directly against
+# stage 3's actual synthetic-page data after [2,4,8] produced a stuck box_loss
+# and P/R/F1/IoU=0.000 for 7 straight epochs -- root cause: 1219 synthetic pages
+# average ~62 words each, but [2,4,8]'s finest scale only has 8x8=64 cells, so
+# most words collide onto the same cell with conflicting box targets:
+#   [2,4,8]   -> N=84   15.7 samples/s, ~78s/epoch,  1.77GB peak
+#   [3,6,12]  -> N=189   7.0 samples/s, ~174s/epoch, 2.21GB peak
+#   [4,8,16]  -> N=336   6.1 samples/s, ~198s/epoch, 2.34GB peak
+# At 384x384 the backbone's fixed cost dominates SARA's O(N^2) term, so N=336
+# costs barely more than N=189 -- unlike the uTHCD table above. [4,8,16] (256
+# finest cells vs ~62 words/page, ~4x headroom) is used for all 3 stages so
+# stage 1/2 checkpoints stay architecture-compatible with stage 3's encoder.
+
+model:
+  d_model: 128
+  num_heads: 4
+  num_sara_layers: 2
+  ffn_ratio: 2.0
+  dropout: 0.1
+  scale_grid_sizes: [4, 8, 16]      # coarse (line) -> fine (word), see FMPE; N=336
+  stem_out_channels: 64
+  # Target element count for R_script's [B, rows, N, 4*d_model] pair tensor per
+  # checkpointed chunk; actual row count is derived as budget / (B*N*4*d_model),
+  # so this stays safe regardless of batch size (a fixed row count doesn't --
+  # see safran/modules/sara.py docstring for what that bug looked like).
+  relation_chunk_budget: 100000000
+  num_scripts: 8                  # scripts covered by IIIT-INDIC-HW-WORDS (stage 2/LRPA)
+  proto_momentum: 0.9             # EMA momentum for LRPA prototype bank
+
+loss:
+  lambda_obj: 1.0     # weight of objectness BCE inside L_det
+  lambda_l1: 5.0       # weight of L1(box) added alongside GIoU inside L_box, see safran/losses.py
+  lambda_proto: 0.5   # weight of L_proto in L_total
+  lambda_stroke: 1.0  # weight of L_stroke in L_total
+  lambda_scale: 0.5   # weight of L_scale in L_total
+
+train:
+  image_size: 384
+  # Tried batch=32/accum=1 (same effective batch, healthier BatchNorm) since GPU
+  # VRAM had headroom (3.75GB of 4GB) -- but this machine only has 7.7GB *system*
+  # RAM (not ~77GB, an earlier wmic misread -- see project notes), which was
+  # already near-full at batch=16. Doubling batch size pushed it over the edge
+  # into Windows disk-swapping: measured per-step time went from ~2.4s to
+  # ~12.5-13.5s (5x slower) with the GPU idling/spiking waiting on swapped data,
+  # confirmed via Task Manager. VRAM headroom existing doesn't mean system RAM
+  # headroom exists too -- reverted to the validated batch=16/accum=2 config.
+  batch_size: 16
+  grad_accum_steps: 2    # effective batch size 32
+  num_workers: 2
+  amp: true
+  optimizer: adamw
+  weight_decay: 0.05
+  epochs:
+    stage1: 15
+    stage2: 10
+    stage3: 30
+  lr:
+    stage1: 3.0e-4
+    stage2: 1.5e-4
+    stage3: 1.0e-4
+
+paths:
+  data_root: "datasets_raw"
+  checkpoints: "checkpoints"
+
+data:
+  # 80-20 split by default; the other three (70-30, 85-15, 90-10) live alongside it
+  # under datasets_raw/uthcd/ if you want to compare split ratios later.
+  uthcd_h5: "datasets_raw/uthcd/uTHCD_b(80-20-split)/80-20-split/uTHCD_8020_compressed.h5"
+  iiit_indic_dir: "datasets_raw/iiit_indic_hw_words"
+  chips_synth_dir: "datasets_raw/chips_synth"
+  scripts: [bn, gu, pn, kn, od, ma, ta, ur]   # matches IIIT-INDIC-HW-WORDS language codes
+  target_script: ta                            # Tamil is the primary target LRL
